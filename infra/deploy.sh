@@ -5,6 +5,7 @@
 # Re-runnable. Optional: PROJECT=<existing-project-id> bash infra/deploy.sh
 set -euo pipefail
 
+SITE=${SITE:-https://vaanisetu.web.app}   # the only origin allowed to call the API
 REGION=asia-south1            # Mumbai: function, storage, Firestore
 GW_REGION=asia-northeast1     # closest region where API Gateway is offered
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -18,7 +19,7 @@ if [ -z "$PROJECT" ] || [ "$PROJECT" = "(unset)" ]; then
   echo "== Creating project $PROJECT"
   gcloud projects create "$PROJECT" --name="VaaniSetu"
 fi
-gcloud config set project "$PROJECT" >/dev/null
+export CLOUDSDK_CORE_PROJECT=$PROJECT   # this run only; your gcloud default is left alone
 if [ "$(gcloud billing projects describe "$PROJECT" --format='value(billingEnabled)')" != "True" ]; then
   BILLING=$(gcloud billing accounts list --filter=open=true --format='value(name)' --limit=1)
   [ -n "$BILLING" ] || { echo "No open billing account. Start the free trial in the console first."; exit 1; }
@@ -36,7 +37,6 @@ gcloud services enable \
   iamcredentials.googleapis.com logging.googleapis.com billingbudgets.googleapis.com
 
 MEDIA=vaanisetu-media-$PROJECT
-WEB=vaanisetu-web-$PROJECT
 FN=vaanisetu-api
 FN_SA=vaanisetu-fn@$PROJECT.iam.gserviceaccount.com
 GW_SA=vaanisetu-gateway@$PROJECT.iam.gserviceaccount.com
@@ -45,18 +45,21 @@ BUILD_SA=vaanisetu-build@$PROJECT.iam.gserviceaccount.com
 # ------------------------------------------------------------------ storage
 echo "== Cloud Storage"
 gcloud storage buckets describe "gs://$MEDIA" >/dev/null 2>&1 || gcloud storage buckets create "gs://$MEDIA" \
-  --location="$REGION" --uniform-bucket-level-access --public-access-prevention
-cat > "$TMP/cors.json" <<'JSON'
-[{"origin": ["*"], "method": ["PUT", "GET"], "responseHeader": ["Content-Type"], "maxAgeSeconds": 3000}]
+  --location="$REGION" --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0
+cat > "$TMP/cors.json" <<JSON
+[{"origin": ["$SITE"], "method": ["PUT", "GET"], "responseHeader": ["Content-Type", "x-goog-content-length-range"], "maxAgeSeconds": 3000}]
 JSON
 cat > "$TMP/lifecycle.json" <<'JSON'
-{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30, "matchesPrefix": ["uploads/"]}}]}
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["uploads/", "audio/"]}}]}
 JSON
 gcloud storage buckets update "gs://$MEDIA" --cors-file="$TMP/cors.json" --lifecycle-file="$TMP/lifecycle.json"
 
 echo "== Firestore"
 gcloud firestore databases describe --database='(default)' >/dev/null 2>&1 || \
   gcloud firestore databases create --location="$REGION" --type=firestore-native
+for group in documents usage; do   # Firestore deletes records once expireAt has passed
+  gcloud firestore fields ttls update expireAt --collection-group="$group" --enable-ttl --async --quiet >/dev/null
+done
 
 # ------------------------------------------------------------------ IAM (least privilege)
 echo "== Service accounts and roles"
@@ -100,8 +103,8 @@ echo "   using $MODEL_ID"
 echo "== Cloud Run function"
 gcloud functions deploy "$FN" --gen2 --region="$REGION" --runtime=python312 \
   --source="$ROOT/backend" --entry-point=api --trigger-http --no-allow-unauthenticated \
-  --service-account="$FN_SA" --build-service-account="projects/$PROJECT/serviceAccounts/$BUILD_SA" --memory=512Mi --timeout=60s --min-instances=0 --max-instances=3 \
-  --set-env-vars="MEDIA_BUCKET=$MEDIA,MODEL_ID=$MODEL_ID,MODEL_LOCATION=global" --quiet
+  --service-account="$FN_SA" --build-service-account="projects/$PROJECT/serviceAccounts/$BUILD_SA" --cpu=1 --memory=1Gi --concurrency=8 --timeout=60s --min-instances=0 --max-instances=3 \
+  --set-env-vars="MEDIA_BUCKET=$MEDIA,MODEL_ID=$MODEL_ID,MODEL_LOCATION=global,ALLOWED_ORIGIN=$SITE" --quiet
 FN_URL=$(gcloud functions describe "$FN" --gen2 --region="$REGION" --format='value(serviceConfig.uri)')
 gcloud functions add-invoker-policy-binding "$FN" --gen2 --region="$REGION" \
   --member="serviceAccount:$GW_SA" >/dev/null
@@ -122,14 +125,8 @@ API_URL="https://$(gcloud api-gateway gateways describe vaanisetu-gateway --loca
 echo "API: $API_URL"
 
 # ------------------------------------------------------------------ frontend
-echo "== Frontend -> Cloud Storage static hosting"
-gcloud storage buckets describe "gs://$WEB" >/dev/null 2>&1 || gcloud storage buckets create "gs://$WEB" \
-  --location="$REGION" --uniform-bucket-level-access
-gcloud storage buckets update "gs://$WEB" --web-main-page-suffix=index.html >/dev/null
-gcloud storage buckets add-iam-policy-binding "gs://$WEB" --member=allUsers --role=roles/storage.objectViewer >/dev/null
+# The site itself is on Firebase Hosting; see "Deploy" in the README.
 sed "s#__API_URL__#$API_URL#" "$ROOT/frontend/config.template.js" > "$ROOT/frontend/config.js"
-gcloud storage rsync "$ROOT/frontend" "gs://$WEB" --recursive --delete-unmatched-destination-objects \
-  --exclude='config\.template\.js$' --cache-control="public, max-age=60"
 
 # ------------------------------------------------------------------ budget guard
 BILLING=$(gcloud billing projects describe "$PROJECT" --format='value(billingAccountName)' | sed 's#billingAccounts/##')
@@ -146,4 +143,4 @@ fi
 echo
 echo "Project: $PROJECT ($PROJECT_NUMBER)"
 echo "API:     $API_URL"
-echo "Site:    https://storage.googleapis.com/$WEB/index.html"
+echo "Site:    $SITE (publish with: npx firebase-tools deploy --only hosting)"
