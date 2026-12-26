@@ -6,7 +6,11 @@ Routes
   POST /upload-url   -> returns a V4 signed Cloud Storage PUT URL for the document photo
   POST /process      -> Cloud Vision text check -> Vertex AI Gemini understanding
                         -> Cloud Text-to-Speech -> Cloud Storage audio -> Firestore record
-  GET  /history      -> latest processed documents from Firestore
+  GET  /history      -> this browser's latest documents from Firestore
+
+Privacy: every document belongs to the random session id its browser made up, and
+only that id can list it. Records stop being listed after a day, and photos, audio and
+records are deleted automatically within two.
 """
 import datetime
 import json
@@ -47,11 +51,20 @@ LANGUAGES = {
     "ar": {"name": "Arabic", "voice": "ar-XA-Wavenet-A", "code": "ar-XA"},
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+KEEP = datetime.timedelta(days=1)
+# Every read costs money, so the public site stops at a fixed number per day.
+DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "60"))
+SESSION_DAILY_LIMIT = int(os.environ.get("SESSION_DAILY_LIMIT", "10"))
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 CORS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+    "Access-Control-Allow-Headers": "Content-Type, X-Vaani-Session",
     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
 }
+
+
+class LimitReached(Exception):
+    pass
 
 
 def respond(status, body):
@@ -68,26 +81,50 @@ def api(request):
         if path.endswith("/upload-url") and request.method == "POST":
             return create_upload_url(body)
         if path.endswith("/process") and request.method == "POST":
-            return process_document(body)
+            return process_document(body, session_id(request))
         if path.endswith("/history") and request.method == "GET":
-            return get_history()
+            return get_history(session_id(request))
         return respond(404, {"error": "Route not found"})
     except ValueError as e:
         return respond(400, {"error": str(e)})
+    except LimitReached as e:
+        return respond(429, {"error": str(e)})
     except Exception as e:  # logged to Cloud Logging
         print("ERROR", repr(e))
         return respond(500, {"error": "Processing failed. Please try again."})
 
 
+# ---------------------------------------------------------------- sessions and limits
+def session_id(request):
+    sid = request.headers.get("X-Vaani-Session", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", sid):
+        raise ValueError("Missing session")
+    return sid
+
+
+def count_use(sid):
+    """Count one read against today's limits, then refuse it if that went over.
+    Increments are atomic, so visitors arriving together never block each other."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ref = db.collection("usage").document(now.strftime("%Y-%m-%d"))
+    ref.set({"total": firestore.Increment(1), "sessions": {sid: firestore.Increment(1)},
+             "expireAt": now + datetime.timedelta(days=2)}, merge=True)
+    used = ref.get().to_dict()
+    if used["total"] > DAILY_LIMIT:
+        raise LimitReached("This demo has reached its limit for today. Please come back tomorrow.")
+    if used["sessions"][sid] > SESSION_DAILY_LIMIT:
+        raise LimitReached("You have reached today's limit for this demo. Please come back tomorrow.")
+
+
 # ---------------------------------------------------------------- signed URLs
-def signed_url(key, method, minutes, content_type=None):
+def signed_url(key, method, minutes, content_type=None, headers=None):
     """V4 signed URL. Cloud Run has no private key, so signing goes through the
     IAM Credentials signBlob API using the function's own service account."""
     if not credentials.valid:
         credentials.refresh(google_requests.Request())
     return bucket.blob(key).generate_signed_url(
         version="v4", method=method, expiration=datetime.timedelta(minutes=minutes),
-        content_type=content_type, service_account_email=credentials.service_account_email,
+        content_type=content_type, headers=headers, service_account_email=credentials.service_account_email,
         access_token=credentials.token,
     )
 
@@ -99,12 +136,14 @@ def create_upload_url(body):
     doc_id = uuid.uuid4().hex[:12]
     ext = "png" if content_type == "image/png" else "jpg"
     key = f"uploads/{doc_id}.{ext}"
-    return respond(200, {"docId": doc_id, "key": key,
-                         "uploadUrl": signed_url(key, "PUT", 5, content_type)})
+    # Cloud Storage itself refuses anything over the size limit.
+    headers = {"x-goog-content-length-range": f"1,{MAX_IMAGE_BYTES}"}
+    return respond(200, {"docId": doc_id, "key": key, "uploadHeaders": {"Content-Type": content_type, **headers},
+                         "uploadUrl": signed_url(key, "PUT", 5, content_type, headers)})
 
 
 # ---------------------------------------------------------------- pipeline
-def process_document(body):
+def process_document(body, sid):
     key = body.get("key", "")
     lang = body.get("language", "en")
     if not re.fullmatch(r"uploads/[0-9a-f]{12}\.(jpg|png)", key):
@@ -115,6 +154,9 @@ def process_document(body):
     timings = {}
 
     blob = bucket.blob(key)
+    if not blob.exists():
+        raise ValueError("The photo was not uploaded. Please try again.")
+    count_use(sid)
     image_bytes = blob.download_as_bytes()
     if len(image_bytes) > MAX_IMAGE_BYTES:
         raise ValueError("Image is larger than 5 MB")
@@ -148,6 +190,8 @@ def process_document(body):
     # 4. Firestore - persist the result
     record = {
         "createdAt": int(time.time() * 1000),
+        "session": sid,
+        "expireAt": datetime.datetime.now(datetime.timezone.utc) + KEEP,
         "docId": doc_id,
         "imageKey": key,
         "audioKey": audio_key,
@@ -173,7 +217,7 @@ Look at the photographed document and reply with ONLY a JSON object with these k
 "title": a short title for the document in English (max 8 words),
 "source_language": the language the document is written in (English name),
 "extracted_text": the full text of the document, transcribed faithfully, preserving line breaks,
-"spoken_summary": a warm, simple explanation of what the document says and what the reader must do, written in {language} for being READ ALOUD (plain sentences, no bullet symbols, no markdown, under 900 characters; say amounts and dates naturally, and read phone or ID numbers digit by digit),
+"spoken_summary": a warm, simple explanation of what the document says and what the reader must do, written in {language} for being READ ALOUD (plain sentences, no bullet symbols, no markdown, under 900 characters; say amounts and dates naturally, and read phone or ID numbers digit by digit; keep the currency printed on the document, so rupees are still called rupees in every language and never pesos, yen or euros; write the names of people and companies in the script {language} uses, so its voice can say them),
 "key_points": array of 3-5 short key facts in {language}, written with normal digits (e.g. 2,170.50, 10 October 2026),
 "action_items": array of 0-3 things the reader must do (with deadlines if any) in {language}, written with normal digits.
 Never invent information that is not in the document."""
@@ -221,14 +265,16 @@ def synthesize(text, lang):
 
 
 # ---------------------------------------------------------------- history
-def get_history():
-    docs = (db.collection(COLLECTION).order_by("createdAt", direction=firestore.Query.DESCENDING)
-            .limit(12).stream())
-    return respond(200, {"items": [with_urls(d.to_dict()) for d in docs]})
+def get_history(sid):
+    docs = db.collection(COLLECTION).where(filter=firestore.FieldFilter("session", "==", sid)).limit(50).stream()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    items = [d for d in (doc.to_dict() for doc in docs) if d["expireAt"] > now]
+    items.sort(key=lambda d: d["createdAt"], reverse=True)
+    return respond(200, {"items": [with_urls(d) for d in items[:12]]})
 
 
 def with_urls(item):
-    item = dict(item)
+    item = {k: v for k, v in item.items() if k not in ("session", "expireAt")}
     item["imageUrl"] = signed_url(item["imageKey"], "GET", 60)
     item["audioUrl"] = signed_url(item["audioKey"], "GET", 60)
     item["languageName"] = LANGUAGES.get(item.get("language"), {}).get("name", "")

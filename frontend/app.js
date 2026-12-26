@@ -8,6 +8,16 @@ const $ = (id) => document.getElementById(id);
 let selectedLang = localStorage.getItem("vaani-lang") || "hi";
 let imageBlob = null;
 
+// A random id kept in this browser. Only it can list the documents read here.
+function newSession() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+let session = newSession();
+try {
+  session = localStorage.getItem("vaani-session") || session;
+  localStorage.setItem("vaani-session", session);
+} catch (e) {}
+
 // ---------- language chips
 LANGS.forEach(([code, label]) => {
   const b = document.createElement("button");
@@ -91,7 +101,7 @@ $("go").addEventListener("click", async () => {
   try {
     setStep("upload");
     const up = await api("/upload-url", { contentType: "image/jpeg" });
-    const put = await fetch(up.uploadUrl, { method: "PUT", headers: { "Content-Type": "image/jpeg" }, body: imageBlob });
+    const put = await fetch(up.uploadUrl, { method: "PUT", headers: up.uploadHeaders, body: imageBlob });
     if (!put.ok) throw new Error("Upload to Cloud Storage failed");
 
     // The server runs the remaining stages in one call; animate them while we wait.
@@ -114,9 +124,10 @@ $("go").addEventListener("click", async () => {
 });
 
 async function api(path, body) {
+  const headers = { "X-Vaani-Session": session };
   const res = await fetch(API + path, body ? {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  } : {});
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  } : { headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || data.message || `Request failed (${res.status})`);
   return data;
