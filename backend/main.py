@@ -55,9 +55,10 @@ KEEP = datetime.timedelta(days=1)
 # Every read costs money, so the public site stops at a fixed number per day.
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "60"))
 SESSION_DAILY_LIMIT = int(os.environ.get("SESSION_DAILY_LIMIT", "10"))
-ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
+ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGIN", "*").split(",")  # comma separated
 CORS = {
-    "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+    "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
+    "Vary": "Origin",
     "Access-Control-Allow-Headers": "Content-Type, X-Vaani-Session",
     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
 }
@@ -73,6 +74,15 @@ def respond(status, body):
 
 @functions_framework.http
 def api(request):
+    body, status, headers = handle(request)
+    # A browser accepts one origin, so answer with the caller's own when it is on the list.
+    origin = request.headers.get("Origin")
+    if origin in ALLOWED_ORIGINS:
+        headers = {**headers, "Access-Control-Allow-Origin": origin}
+    return body, status, headers
+
+
+def handle(request):
     if request.method == "OPTIONS":
         return ("", 204, CORS)
     path = request.path

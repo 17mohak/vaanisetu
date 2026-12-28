@@ -5,7 +5,7 @@
 # Re-runnable. Optional: PROJECT=<existing-project-id> bash infra/deploy.sh
 set -euo pipefail
 
-SITE=${SITE:-https://vaanisetu.web.app}   # the only origin allowed to call the API
+SITE=${SITE:-https://vaanisetu.mohak.codes,https://vaanisetu.web.app}   # comma separated: the only origins allowed to call the API
 REGION=asia-south1            # Mumbai: function, storage, Firestore
 GW_REGION=asia-northeast1     # closest region where API Gateway is offered
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -47,7 +47,7 @@ echo "== Cloud Storage"
 gcloud storage buckets describe "gs://$MEDIA" >/dev/null 2>&1 || gcloud storage buckets create "gs://$MEDIA" \
   --location="$REGION" --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0
 cat > "$TMP/cors.json" <<JSON
-[{"origin": ["$SITE"], "method": ["PUT", "GET"], "responseHeader": ["Content-Type", "x-goog-content-length-range"], "maxAgeSeconds": 3000}]
+[{"origin": ["${SITE//,/\",\"}"], "method": ["PUT", "GET"], "responseHeader": ["Content-Type", "x-goog-content-length-range"], "maxAgeSeconds": 3000}]
 JSON
 cat > "$TMP/lifecycle.json" <<'JSON'
 {"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["uploads/", "audio/"]}}]}
@@ -104,7 +104,7 @@ echo "== Cloud Run function"
 gcloud functions deploy "$FN" --gen2 --region="$REGION" --runtime=python312 \
   --source="$ROOT/backend" --entry-point=api --trigger-http --no-allow-unauthenticated \
   --service-account="$FN_SA" --build-service-account="projects/$PROJECT/serviceAccounts/$BUILD_SA" --cpu=1 --memory=1Gi --concurrency=8 --timeout=60s --min-instances=0 --max-instances=3 \
-  --set-env-vars="MEDIA_BUCKET=$MEDIA,MODEL_ID=$MODEL_ID,MODEL_LOCATION=global,ALLOWED_ORIGIN=$SITE" --quiet
+  --set-env-vars="^;^MEDIA_BUCKET=$MEDIA;MODEL_ID=$MODEL_ID;MODEL_LOCATION=global;ALLOWED_ORIGIN=$SITE" --quiet
 FN_URL=$(gcloud functions describe "$FN" --gen2 --region="$REGION" --format='value(serviceConfig.uri)')
 gcloud functions add-invoker-policy-binding "$FN" --gen2 --region="$REGION" \
   --member="serviceAccount:$GW_SA" >/dev/null
