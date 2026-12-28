@@ -111,6 +111,7 @@ $("go").addEventListener("click", async () => {
     ticker.forEach(clearTimeout);
     setStep("all");
     showResult(result, true);
+    window.mohakTrack?.("document-read");
     loadHistory();
   } catch (err) {
     (ticker || []).forEach(clearTimeout);
