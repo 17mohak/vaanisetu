@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://vaanisetu.web.app"><img src="docs/bridge.svg" width="100%" alt="A handwritten prescription line, one tablet once a week on Sunday, crosses a bridge of sound and comes out spoken in seven languages."></a>
+  <a href="https://vaanisetu.mohak.codes"><img src="docs/bridge.svg" width="100%" alt="A handwritten prescription line, one tablet once a week on Sunday, crosses a bridge of sound and comes out spoken in seven languages."></a>
 </p>
 
 <h1 align="center">वाणी सेतु · VaaniSetu</h1>
@@ -8,7 +8,7 @@
 
 <p align="center">Photograph a prescription, a bill, a notice or a form.<br>Hear what it says, and what you have to do, in your own language.</p>
 
-<p align="center"><a href="https://vaanisetu.web.app"><b>Try it with a sample document →</b></a></p>
+<p align="center"><a href="https://vaanisetu.mohak.codes"><b>Try it with a sample document →</b></a></p>
 
 ---
 
